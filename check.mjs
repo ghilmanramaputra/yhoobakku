@@ -1,4 +1,4 @@
-// Yahoo! Auctions Japan watcher for Tamiya Buck Blader. Node 22, no dependencies.
+// Yahoo! Auctions Japan scheduled checker. Node 22, no dependencies.
 // The same file runs on GitHub Actions and on the Windows PC; both share one state file in the
 // GitHub repo, so a listing is notified once by whichever side sees it first.
 //
@@ -6,9 +6,11 @@
 //   BARU          - every new Yahoo! Auctions listing whose title passes the filter
 //   SEGERA TUTUP  - an auction that closes within endingSoonMinutes (once per auction)
 //
-// Keywords and filters: config.json. PC-only settings (ntfy topic, repo, loop): local.json.
+// Name, keywords and filters are not in this repo: on GitHub Actions they come from the
+// WATCH_CONFIG secret (base64 of config.json), on the PC from a local config.json (not committed).
+// PC-only settings (ntfy topic, repo, loop): local.json.
 // Flags: --once (single check)  --dry (show filter verdicts, send nothing)  --test-phone
-// Env on GitHub Actions: NTFY_TOPIC, GITHUB_TOKEN, GITHUB_REPOSITORY, CHECKS, INTERVAL_SEC
+// Env on GitHub Actions: NTFY_TOPIC, WATCH_CONFIG, GITHUB_TOKEN, GITHUB_REPOSITORY, CHECKS, INTERVAL_SEC
 
 import { readFileSync, writeFileSync, existsSync, appendFileSync } from "node:fs";
 import { execFileSync, execFile } from "node:child_process";
@@ -29,18 +31,20 @@ function log(msg) {
 }
 
 // ---------- settings ----------
-const config = readJson(join(DIR, "config.json"));
+const config = process.env.WATCH_CONFIG
+  ? JSON.parse(Buffer.from(process.env.WATCH_CONFIG.trim(), "base64").toString("utf8").replace(/^﻿/, ""))
+  : readJson(join(DIR, "config.json"));
 const LOCAL_FILE = join(DIR, "local.json");
 const local = existsSync(LOCAL_FILE) ? readJson(LOCAL_FILE) : {};
 if (!ON_ACTIONS && !local.ntfyTopic && !process.env.NTFY_TOPIC) {
   // Generated once on this PC and kept in local.json, which never goes to GitHub.
-  local.ntfyTopic = "yahoobb-" + [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  local.ntfyTopic = "w-" +[...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
   writeFileSync(LOCAL_FILE, JSON.stringify(local, null, 2) + "\n");
 }
 const NTFY_TOPIC = (process.env.NTFY_TOPIC || local.ntfyTopic || "").trim();
 const REPO = process.env.GITHUB_REPOSITORY || local.githubRepo || "";
 const STATE_PATH = config.stateFile || "state.json";
-const NAME = config.productName || "Buck Blader";
+const NAME = config.productName || "Item";
 const ENDING_MIN = Number(config.endingSoonMinutes ?? 120);
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
 const searchUrl = (kw, s1 = "new", o1 = "d") =>
@@ -57,20 +61,22 @@ function isTarget(name) {
   return MUST.some((m) => n.includes(m));
 }
 
-// ---------- era label (shown in the notification, never filters anything) ----------
-// 19303 = original March 1997 kit, 95532 = February 2020 re-issue. Item numbers in the title win;
-// otherwise seller words: 当時物 (vintage) vs 再販/復刻 (re-release). ntfy turns the tag into an emoji.
+// ---------- edition label (shown in the notification, never filters anything) ----------
+// Item numbers from the config win; otherwise seller words: 当時物 (vintage) vs 再販/復刻
+// (re-release). ntfy turns the tag into an emoji.
 function era(name) {
+  const E = config.era;
+  if (!E) return { label: "", tag: "new" };
   const n = (name || "").normalize("NFKC");
-  const has1997 = n.includes("19303"), has2020 = n.includes("95532");
-  let old = has1997 && !has2020, reissue = has2020 && !has1997;
-  if (!has1997 && !has2020) {
+  const hasOld = E.old.codes.some((c) => n.includes(c)), hasNew = E.reissue.codes.some((c) => n.includes(c));
+  let old = hasOld && !hasNew, reissue = hasNew && !hasOld;
+  if (!hasOld && !hasNew) {
     const o = /当時物|当時もの/.test(n), r = /再販|復刻/.test(n);
     old = o && !r; reissue = r && !o;
   }
-  if (old) return { label: "[1997 / 19303]", tag: "jp" };
-  if (reissue) return { label: "[2020 / 95532]", tag: "repeat" };
-  return { label: "[belum jelas]", tag: "grey_question" };
+  if (old) return { label: E.old.label, tag: "jp" };
+  if (reissue) return { label: E.reissue.label, tag: "repeat" };
+  return { label: E.unknownLabel || "", tag: "grey_question" };
 }
 
 // ---------- Yahoo! Auctions search ----------
@@ -196,7 +202,7 @@ function getToken() {
 }
 const LOCAL_STATE = join(DIR, "state.json");
 const GH_URL = `https://api.github.com/repos/${REPO}/contents/${STATE_PATH}`;
-const ghHeaders = () => ({ Authorization: `Bearer ${ghToken}`, Accept: "application/vnd.github+json", "User-Agent": "yahoo-buck-blader" });
+const ghHeaders = () => ({ Authorization: `Bearer ${ghToken}`, Accept: "application/vnd.github+json", "User-Agent": "yhoobakku" });
 // ids: listings already notified; reminded: auctions that got their SEGERA TUTUP message;
 // fails: failed checks in a row; rate: last BCA rate read ({sell, asOf}).
 const parseState = (text) => {
