@@ -34,6 +34,8 @@ function log(msg) {
 const config = process.env.WATCH_CONFIG
   ? JSON.parse(Buffer.from(process.env.WATCH_CONFIG.trim(), "base64").toString("utf8").replace(/^﻿/, ""))
   : readJson(join(DIR, "config.json"));
+// Public Actions logs: the runner replaces these words with *** wherever they would appear.
+if (ON_ACTIONS) for (const v of [config.productName, ...config.keywords, ...config.mustMatch]) if (v && v.length > 3) console.log(`::add-mask::${v}`);
 const LOCAL_FILE = join(DIR, "local.json");
 const local = existsSync(LOCAL_FILE) ? readJson(LOCAL_FILE) : {};
 if (!ON_ACTIONS && !local.ntfyTopic && !process.env.NTFY_TOPIC) {
@@ -276,7 +278,7 @@ async function checkOnce() {
   const fresh = items.filter((i) => !seen.has(i.id)).sort((a, b) => a.price - b.price);
   for (const n of fresh) {
     const e = era(n.name);
-    log(`BARU (${n.auction ? "lelang" : "harga tetap"}): ${n.price} yen | ${n.name} | ${n.url}`);
+    if (!ON_ACTIONS) log(`BARU (${n.auction ? "lelang" : "harga tetap"}): ${n.price} yen | ${n.name} | ${n.url}`);
     await notify({
       title: `${NAME} baru (Yahoo ${n.auction ? "Lelang" : "Beli Langsung"}) ${e.label}: ${rp(n.price, rate)}`,
       message: detail(n, rate), url: n.url, image: n.thumb, tags: [e.tag, n.auction ? "hammer" : "shopping_cart"],
@@ -293,7 +295,7 @@ async function checkOnce() {
     : [];
   for (const n of ending.filter((n) => !freshIds.has(n.id))) {
     const e = era(n.name);
-    log(`SEGERA TUTUP (${left(n.end)}): ${n.price} yen, ${n.bids} bid | ${n.name} | ${n.url}`);
+    if (!ON_ACTIONS) log(`SEGERA TUTUP (${left(n.end)}): ${n.price} yen, ${n.bids} bid | ${n.name} | ${n.url}`);
     await notify({
       title: `SEGERA TUTUP ${left(n.end)} | ${NAME} ${e.label}: ${rp(n.price, rate)}`,
       message: detail(n, rate), url: n.url, image: n.thumb, tags: ["alarm_clock"], priority: 5,
