@@ -1,5 +1,5 @@
 # Goes to .github/workflows/yahoo-watch.yml in the GitHub repo.
-name: Yahoo Buck Blader watcher
+name: Scheduled check
 
 on:
   schedule:
@@ -30,6 +30,7 @@ jobs:
         run: node check.mjs
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          WATCH_CONFIG: ${{ secrets.WATCH_CONFIG }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHECKS: 3
           INTERVAL_SEC: 180
