@@ -1,4 +1,4 @@
 @echo off
-title Yahoo Buck Blader Watcher
+title yhoobakku
 node "%~dp0check.mjs"
 pause
