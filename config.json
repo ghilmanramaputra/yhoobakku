@@ -1,0 +1,8 @@
+{
+  "stateFile": "state.json",
+  "productName": "Buck Blader",
+  "keywords": ["バックブレーダー", "Buck Blader", "バックブレイダー"],
+  "mustMatch": ["バックブレーダー", "バックブレイダー", "buckblader", "buckbrader"],
+  "exclude": ["トレカ", "カード", "スリーブ", "コレクションシール"],
+  "endingSoonMinutes": 120
+}
