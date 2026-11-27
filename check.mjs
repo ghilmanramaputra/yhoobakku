@@ -1,0 +1,350 @@
+// Yahoo! Auctions Japan watcher for Tamiya Buck Blader. Node 22, no dependencies.
+// The same file runs on GitHub Actions and on the Windows PC; both share one state file in the
+// GitHub repo, so a listing is notified once by whichever side sees it first.
+//
+// Notifications go to the ntfy app, prices in rupiah (BCA bank notes selling rate):
+//   BARU          - every new Yahoo! Auctions listing whose title passes the filter
+//   SEGERA TUTUP  - an auction that closes within endingSoonMinutes (once per auction)
+//
+// Keywords and filters: config.json. PC-only settings (ntfy topic, repo, loop): local.json.
+// Flags: --once (single check)  --dry (show filter verdicts, send nothing)  --test-phone
+// Env on GitHub Actions: NTFY_TOPIC, GITHUB_TOKEN, GITHUB_REPOSITORY, CHECKS, INTERVAL_SEC
+
+import { readFileSync, writeFileSync, existsSync, appendFileSync } from "node:fs";
+import { execFileSync, execFile } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const DIR = dirname(fileURLToPath(import.meta.url));
+const ARGS = new Set(process.argv.slice(2));
+const ON_ACTIONS = !!process.env.GITHUB_ACTIONS;
+const readJson = (p) => JSON.parse(readFileSync(p, "utf8").replace(/^﻿/, ""));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function log(msg) {
+  const d = new Date(Date.now() + 7 * 3600 * 1000).toISOString().replace("T", " ").slice(0, 19);
+  const line = `[${d}] ${msg}`;
+  console.log(line);
+  if (!ON_ACTIONS && !ARGS.has("--dry")) try { appendFileSync(join(DIR, "watcher.log"), line + "\n"); } catch {}
+}
+
+// ---------- settings ----------
+const config = readJson(join(DIR, "config.json"));
+const LOCAL_FILE = join(DIR, "local.json");
+const local = existsSync(LOCAL_FILE) ? readJson(LOCAL_FILE) : {};
+if (!ON_ACTIONS && !local.ntfyTopic && !process.env.NTFY_TOPIC) {
+  // Generated once on this PC and kept in local.json, which never goes to GitHub.
+  local.ntfyTopic = "yahoobb-" + [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  writeFileSync(LOCAL_FILE, JSON.stringify(local, null, 2) + "\n");
+}
+const NTFY_TOPIC = (process.env.NTFY_TOPIC || local.ntfyTopic || "").trim();
+const REPO = process.env.GITHUB_REPOSITORY || local.githubRepo || "";
+const STATE_PATH = config.stateFile || "state.json";
+const NAME = config.productName || "Buck Blader";
+const ENDING_MIN = Number(config.endingSoonMinutes ?? 120);
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
+const searchUrl = (kw, s1 = "new", o1 = "d") =>
+  "https://auctions.yahoo.co.jp/search/search?p=" + encodeURIComponent(kw) + `&s1=${s1}&o1=${o1}&n=100`;
+const SEARCH_PAGE = searchUrl(config.keywords[0]);
+
+// ---------- title filter ----------
+const norm = (s) => (s || "").normalize("NFKC").toLowerCase().replace(/[\s\-_.・]/g, "");
+const MUST = config.mustMatch.map(norm);
+const EXCLUDE = (config.exclude || []).map(norm);
+function isTarget(name) {
+  const n = norm(name);
+  if (EXCLUDE.some((x) => n.includes(x))) return false;
+  return MUST.some((m) => n.includes(m));
+}
+
+// ---------- era label (shown in the notification, never filters anything) ----------
+// 19303 = original March 1997 kit, 95532 = February 2020 re-issue. Item numbers in the title win;
+// otherwise seller words: 当時物 (vintage) vs 再販/復刻 (re-release). ntfy turns the tag into an emoji.
+function era(name) {
+  const n = (name || "").normalize("NFKC");
+  const has1997 = n.includes("19303"), has2020 = n.includes("95532");
+  let old = has1997 && !has2020, reissue = has2020 && !has1997;
+  if (!has1997 && !has2020) {
+    const o = /当時物|当時もの/.test(n), r = /再販|復刻/.test(n);
+    old = o && !r; reissue = r && !o;
+  }
+  if (old) return { label: "[1997 / 19303]", tag: "jp" };
+  if (reissue) return { label: "[2020 / 95532]", tag: "repeat" };
+  return { label: "[belum jelas]", tag: "grey_question" };
+}
+
+// ---------- Yahoo! Auctions search ----------
+// The search page is a Next.js page; the listings are in its __NEXT_DATA__ JSON.
+// s1=new&o1=d: newest first.  s1=end&o1=a: closing soonest first.
+async function searchYahoo(keyword, s1 = "new", o1 = "d") {
+  const res = await fetch(searchUrl(keyword, s1, o1), { headers: { "User-Agent": UA, "Accept-Language": "ja" }, signal: AbortSignal.timeout(30000) });
+  if (!res.ok) throw new Error(`Yahoo HTTP ${res.status}`);
+  const m = (await res.text()).match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+  if (!m) throw new Error("Yahoo: data listing tidak ditemukan di halaman");
+  const listing = JSON.parse(m[1])?.props?.pageProps?.initialState?.search?.items?.listing;
+  if (!listing || !Array.isArray(listing.items)) throw new Error("Yahoo: format halaman berubah");
+  return listing.items.map((it) => ({
+    id: String(it.auctionId),
+    name: it.title,
+    price: Number(it.price),
+    url: `https://auctions.yahoo.co.jp/jp/auction/${it.auctionId}`,
+    thumb: it.imageUrl,
+    auction: !it.isFixedPrice,
+    buyNow: it.buyNowPrice ? Number(it.buyNowPrice) : 0,
+    bids: Number(it.bidCount || 0),
+    end: Date.parse(it.endTime || "") || 0,
+    cond: it.itemCondition || "",
+  }));
+}
+
+// Every keyword newest first, plus closing-soonest for the SEGERA TUTUP lane. A failing request
+// does not block the others; only when all of them fail is the check counted as failed.
+async function collect() {
+  const byId = new Map();
+  const errors = [];
+  let calls = 0;
+  for (const kw of config.keywords) {
+    for (const [s1, o1] of [["new", "d"], ["end", "a"]]) {
+      calls++;
+      try {
+        for (const it of await searchYahoo(kw, s1, o1)) if (!byId.has(it.id)) byId.set(it.id, it);
+      } catch (e) { errors.push(`${kw} (${s1}): ${e.message}`); }
+      await sleep(400);
+    }
+  }
+  return { items: [...byId.values()].filter((it) => isTarget(it.name)), errors, allFailed: errors.length === calls };
+}
+
+// "2026-11-15T20:31:06+09:00" -> "Minggu, 15 Nov 2026 18:31 WIB" (UTC+7)
+const ID_DAYS = ["Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"];
+const ID_MONTHS = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
+function toWib(t) {
+  if (!t) return "";
+  const d = new Date(t + 7 * 3600 * 1000);
+  const pad = (x) => String(x).padStart(2, "0");
+  return `${ID_DAYS[d.getUTCDay()]}, ${d.getUTCDate()} ${ID_MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} WIB`;
+}
+function left(t) {
+  const m = Math.max(0, Math.round((t - Date.now()) / 60000));
+  return m >= 60 ? `${Math.floor(m / 60)} jam ${m % 60} menit` : `${m} menit`;
+}
+
+// ---------- BCA bank notes selling rate (rupiah per 1 yen) ----------
+let rateCache = null; // { sell, asOf, at }  at = 0 when it came from the state file
+async function fetchBcaRate() {
+  const res = await fetch("https://www.bca.co.id/id/informasi/kurs", { headers: { "User-Agent": UA, "Accept-Language": "id" }, signal: AbortSignal.timeout(30000) });
+  if (!res.ok) throw new Error(`BCA HTTP ${res.status}`);
+  const html = await res.text();
+  const row = html.match(/<tr[^>]*code="JPY"[\s\S]*?rate-type="BankNotes-sell">\s*<p>\s*([\d.,]+)\s*<\/p>/);
+  if (!row) throw new Error("BCA: baris JPY bank notes tidak ditemukan");
+  const sell = Number(row[1].replace(/\./g, "").replace(",", "."));
+  if (!(sell > 20 && sell < 1000)) throw new Error(`BCA: nilai kurs tidak wajar (${row[1]})`);
+  const when = html.match(/<span>Bank Notes<\/span>\s*<br\s*\/?>\s*<span[^>]*>([^<]+)<\/span>/);
+  return { sell, asOf: when ? when[1].trim() : "" };
+}
+// Fresh rate at most once an hour; if BCA can't be reached the last stored rate is used.
+async function getRate(state) {
+  if (rateCache && Date.now() - rateCache.at < 3600 * 1000) return rateCache;
+  try { rateCache = { ...(await fetchBcaRate()), at: Date.now() }; }
+  catch (e) {
+    log(`Kurs BCA gagal diambil: ${e.message}${state.rate ? "; pakai kurs tersimpan" : ""}`);
+    if (!rateCache && state.rate) rateCache = { ...state.rate, at: 0 };
+  }
+  return rateCache;
+}
+const dots = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+const rp = (yen, rate) => (rate ? `Rp ${dots(yen * rate.sell)}` : `${dots(yen)} yen (kurs BCA belum terbaca)`);
+const rateLine = (rate) => (rate ? `Kurs jual bank notes BCA: Rp ${String(rate.sell).replace(".", ",")}/yen${rate.asOf ? ` (${rate.asOf})` : ""}` : "");
+const lines = (...xs) => xs.filter(Boolean).join("\n");
+
+// ---------- notifications ----------
+function toast(title, message, url, image) {
+  if (ON_ACTIONS || process.platform !== "win32" || local.toast === false) return;
+  const data = Buffer.from(JSON.stringify({ title, message, url: url || "", image: image || "" }), "utf8").toString("base64");
+  execFile("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(DIR, "toast.ps1"), "-Data", data], { windowsHide: true }, () => {});
+}
+async function notify({ title, message, url, image, tags = ["racing_car"], priority = 4 }) {
+  toast(title, message, url, image);
+  const payload = { topic: NTFY_TOPIC, title, message, priority, tags };
+  if (url) { payload.click = url; payload.actions = [{ action: "view", label: "Buka listing", url }]; }
+  if (image) payload.attach = image;
+  try {
+    const r = await fetch(local.ntfyServer || "https://ntfy.sh", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+    if (!r.ok) log(`ntfy HTTP ${r.status}`);
+  } catch (e) { log(`Kirim ke HP gagal: ${e.message}`); }
+}
+
+// Body lines of a listing: what kind of sale it is, bids, buy-now price, closing time.
+function detail(n, rate) {
+  if (!n.auction) return lines(n.name, `Harga tetap, bisa langsung dibeli${n.cond === "NEW" ? " (baru)" : ""}`, rateLine(rate));
+  return lines(n.name,
+    `Lelang: harga saat ini ${rp(n.price, rate)}, ${n.bids} bid`,
+    n.buyNow && n.buyNow !== n.price && `Bisa beli langsung: ${rp(n.buyNow, rate)}`,
+    n.end && `Tutup: ${toWib(n.end)} (${left(n.end)} lagi)`,
+    rateLine(rate));
+}
+
+// ---------- shared state ----------
+// With a repo configured the state file lives in that GitHub repo and is shared by the PC and the
+// GitHub watcher. Without one (local testing) a state.json next to this script is used.
+let ghToken = process.env.GITHUB_TOKEN || "";
+function getToken() {
+  if (ghToken || !REPO) return ghToken;
+  try { ghToken = execFileSync(local.ghExe || "gh", ["auth", "token"], { encoding: "utf8", windowsHide: true }).trim(); }
+  catch { log("Token GitHub tidak terbaca (gh auth login belum dilakukan?); pakai catatan lokal."); }
+  return ghToken;
+}
+const LOCAL_STATE = join(DIR, "state.json");
+const GH_URL = `https://api.github.com/repos/${REPO}/contents/${STATE_PATH}`;
+const ghHeaders = () => ({ Authorization: `Bearer ${ghToken}`, Accept: "application/vnd.github+json", "User-Agent": "yahoo-buck-blader" });
+// ids: listings already notified; reminded: auctions that got their SEGERA TUTUP message;
+// fails: failed checks in a row; rate: last BCA rate read ({sell, asOf}).
+const parseState = (text) => {
+  const s = JSON.parse(text.replace(/^﻿/, ""));
+  return { ids: s.ids || null, reminded: s.reminded || [], fails: s.fails || 0, rate: s.rate || null };
+};
+const emptyState = () => parseState("{}");
+
+async function loadState() {
+  if (!getToken()) return { state: existsSync(LOCAL_STATE) ? parseState(readFileSync(LOCAL_STATE, "utf8")) : emptyState(), sha: null };
+  const r = await fetch(GH_URL, { headers: ghHeaders() });
+  if (r.status === 404) return { state: emptyState(), sha: null };
+  if (!r.ok) throw new Error(`GitHub GET ${r.status}`);
+  const j = await r.json();
+  return { state: parseState(Buffer.from(j.content, "base64").toString("utf8")), sha: j.sha };
+}
+async function updateState(mutate) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const { state, sha } = await loadState();
+    mutate(state);
+    if (state.ids) state.ids = state.ids.slice(-3000);
+    state.reminded = state.reminded.slice(-1000);
+    const text = JSON.stringify(state) + "\n";
+    if (!ghToken) { writeFileSync(LOCAL_STATE, text); return state; }
+    const r = await fetch(GH_URL, {
+      method: "PUT",
+      headers: ghHeaders(),
+      body: JSON.stringify({ message: "Update state", content: Buffer.from(text).toString("base64"), sha: sha || undefined }),
+    });
+    if (r.ok) return state;
+    if (r.status === 403) throw new Error("GitHub PUT 403: aktifkan Settings > Actions > General > Workflow permissions > Read and write permissions");
+    if (r.status !== 409 && r.status !== 422) throw new Error(`GitHub PUT ${r.status}`);
+    await sleep(1000 + Math.random() * 2000); // the other watcher wrote at the same moment; reload and retry
+  }
+  throw new Error("Gagal menyimpan catatan setelah 5x");
+}
+const addIds = (ids, more) => [...new Set([...(ids || []), ...more])];
+
+// ---------- one check ----------
+async function checkOnce() {
+  const { state } = await loadState();
+  const rate = await getRate(state);
+  const { items, errors, allFailed } = await collect();
+
+  if (errors.length) log(`Sebagian pencarian gagal: ${errors.join(" | ")}`);
+  if (allFailed) {
+    const s = await updateState((st) => { st.fails += 1; });
+    log(`GAGAL (${s.fails}x berturut-turut)`);
+    if (s.fails === 5) await notify({ title: `Watcher Yahoo ${NAME} bermasalah`, message: `5x gagal berturut-turut: ${errors[0]}`, url: SEARCH_PAGE, tags: ["rotating_light"] });
+    return;
+  }
+  const rateChanged = !!(rate && rate.at && (!state.rate || state.rate.sell !== rate.sell || state.rate.asOf !== rate.asOf));
+  const saveRate = (st) => { if (rateChanged) st.rate = { sell: rate.sell, asOf: rate.asOf }; };
+
+  // First run: record what is already listed, notify nothing but a single "aktif" message.
+  if (!state.ids) {
+    await updateState((st) => { st.ids = addIds(st.ids, items.map((i) => i.id)); st.fails = 0; saveRate(st); });
+    const auctions = items.filter((i) => i.auction).length;
+    log(`Run pertama: ${items.length} listing dicatat.`);
+    await notify({
+      title: `Watcher Yahoo ${NAME} aktif`,
+      message: lines(`${items.length} listing yang sedang tayang dicatat (${auctions} lelang, ${items.length - auctions} harga tetap).`,
+        "Listing baru berikutnya akan dikirim ke sini.", ENDING_MIN > 0 && `Lelang yang tutup dalam ${ENDING_MIN} menit juga diingatkan.`),
+      url: SEARCH_PAGE, tags: ["white_check_mark"],
+    });
+    return;
+  }
+
+  // Lane BARU
+  const seen = new Set(state.ids);
+  const fresh = items.filter((i) => !seen.has(i.id)).sort((a, b) => a.price - b.price);
+  for (const n of fresh) {
+    const e = era(n.name);
+    log(`BARU (${n.auction ? "lelang" : "harga tetap"}): ${n.price} yen | ${n.name} | ${n.url}`);
+    await notify({
+      title: `${NAME} baru (Yahoo ${n.auction ? "Lelang" : "Beli Langsung"}) ${e.label}: ${rp(n.price, rate)}`,
+      message: detail(n, rate), url: n.url, image: n.thumb, tags: [e.tag, n.auction ? "hammer" : "shopping_cart"],
+    });
+  }
+
+  // Lane SEGERA TUTUP: an auction closing within ENDING_MIN minutes, once. A new listing that is
+  // already this close already showed its closing time in the BARU message, so it only gets marked.
+  const now = Date.now();
+  const reminded = new Set(state.reminded);
+  const freshIds = new Set(fresh.map((n) => n.id));
+  const ending = ENDING_MIN > 0
+    ? items.filter((i) => i.auction && i.end > now && i.end - now <= ENDING_MIN * 60000 && !reminded.has(i.id)).sort((a, b) => a.end - b.end)
+    : [];
+  for (const n of ending.filter((n) => !freshIds.has(n.id))) {
+    const e = era(n.name);
+    log(`SEGERA TUTUP (${left(n.end)}): ${n.price} yen, ${n.bids} bid | ${n.name} | ${n.url}`);
+    await notify({
+      title: `SEGERA TUTUP ${left(n.end)} | ${NAME} ${e.label}: ${rp(n.price, rate)}`,
+      message: detail(n, rate), url: n.url, image: n.thumb, tags: ["alarm_clock"], priority: 5,
+    });
+  }
+
+  if (fresh.length || ending.length || rateChanged || state.fails) {
+    await updateState((st) => {
+      st.ids = addIds(st.ids, fresh.map((n) => n.id));
+      st.reminded = [...new Set([...st.reminded, ...ending.map((n) => n.id)])];
+      st.fails = 0; saveRate(st);
+    });
+  }
+  log(`OK: ${items.length} listing dicek, ${fresh.length} baru, ${ending.length} segera tutup.`);
+}
+
+// ---------- dry run: show what the filter accepts and rejects, send nothing ----------
+async function dryRun() {
+  const rate = await getRate(emptyState());
+  let out = rateLine(rate) + "\n";
+  const seen = new Set();
+  for (const kw of config.keywords) {
+    out += `\n===== ${kw} (terbaru) =====\n`;
+    for (const it of await searchYahoo(kw)) {
+      if (seen.has(it.id)) continue;
+      seen.add(it.id);
+      const kind = it.auction ? `lelang ${it.bids} bid, tutup ${toWib(it.end)}` : "harga tetap";
+      out += `${isTarget(it.name) ? "LOLOS  " : "DITOLAK"} ${rp(it.price, rate).padStart(13)}  [${kind}]  ${it.name}\n`;
+    }
+  }
+  writeFileSync(join(DIR, "dryrun.txt"), out);
+  console.log(out);
+}
+
+// ---------- main ----------
+if (ARGS.has("--dry")) { await dryRun(); process.exit(0); }
+if (!NTFY_TOPIC) {
+  console.log("Topic ntfy belum diisi (secret NTFY_TOPIC di GitHub, atau ntfyTopic di local.json).");
+  process.exit(process.env.GITHUB_EVENT_NAME === "schedule" ? 0 : 1);
+}
+if (ARGS.has("--test-phone")) {
+  await notify({ title: `Tes notifikasi Yahoo ${NAME}`, message: "Kalau ini muncul di HP, notifikasi berfungsi.", url: SEARCH_PAGE, priority: 3, tags: ["tada"] });
+  console.log(`Terkirim ke topic ntfy: ${NTFY_TOPIC}`);
+  process.exit(0);
+}
+
+const loopMinutes = ON_ACTIONS || ARGS.has("--once") ? 0 : Number(local.loopMinutes || 0);
+if (loopMinutes) {
+  log(`Memantau Yahoo! Auctions (${NAME}) setiap ${loopMinutes} menit. Catatan bersama: ${REPO || "(lokal)"}`);
+  for (;;) {
+    try { await checkOnce(); } catch (e) { log(`ERROR: ${e.message}`); }
+    await sleep(loopMinutes * 60000 + Math.random() * 30000);
+  }
+} else {
+  const checks = Number(process.env.CHECKS || 1), gap = Number(process.env.INTERVAL_SEC || 180);
+  for (let i = 0; i < checks; i++) {
+    if (i > 0) await sleep(gap * 1000);
+    try { await checkOnce(); } catch (e) { log(`ERROR: ${e.message}`); }
+  }
+}
