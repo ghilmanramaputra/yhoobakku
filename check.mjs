@@ -96,14 +96,31 @@ async function politeFetch(url, init = {}) {
   if (wait > 0) await sleep(wait);
   h.last = Date.now();
   const res = await fetch(url, init);
+  const label = SITE_LABELS[host] || host, where = ON_ACTIONS ? "GitHub" : "PC";
   if (res.status === 429 || res.status === 403) {
     h.backoff = Math.min(h.backoff ? h.backoff * 2 : 30 * 60000, 6 * 3600000);
     h.until = Date.now() + h.backoff;
+    if (!h.alerted) {
+      h.alerted = true;
+      await notify({
+        title: `IP dibatasi oleh ${label} (${where})`,
+        message: lines(`${label} membalas HTTP ${res.status} (terlalu banyak permintaan).`,
+          `Watcher berhenti menghubungi ${label} sampai ${toWib(h.until)}, lalu mencoba lagi sekali. Notif listing dari situs ini tertunda selama jeda.`),
+        tags: ["warning"], priority: 3,
+      });
+    }
     throw new Cooldown(`${host} membalas HTTP ${res.status}; dijeda ${Math.round(h.backoff / 60000)} menit sampai ${toWib(h.until)}`);
   }
-  if (res.ok) h.backoff = 0;
+  if (res.ok) {
+    h.backoff = 0;
+    if (h.alerted) {
+      h.alerted = false;
+      await notify({ title: `Pulih: ${label} bisa diakses lagi (${where})`, message: "Pencarian berjalan normal lagi.", tags: ["white_check_mark"], priority: 3 });
+    }
+  }
   return res;
 }
+const SITE_LABELS = { "auctions.yahoo.co.jp": "Yahoo Auctions", "paypayfleamarket.yahoo.co.jp": "Yahoo Flea Market", "api.mercari.jp": "Mercari", "gql.tokopedia.com": "Tokopedia" };
 
 // ---------- Yahoo! Auctions search ----------
 // The search page is a Next.js page; the listings are in its __NEXT_DATA__ JSON.
@@ -269,7 +286,7 @@ const ghHeaders = () => ({ Authorization: `Bearer ${ghToken}`, Accept: "applicat
 // fails: failed checks in a row; rate: last BCA rate read ({sell, asOf}).
 const parseState = (text) => {
   const s = JSON.parse(text.replace(/^﻿/, ""));
-  return { ids: s.ids || null, reminded: s.reminded || [], fails: s.fails || 0, rate: s.rate || null };
+  return { ids: s.ids || null, reminded: s.reminded || [], fails: s.fails || 0, rate: s.rate || null, statusDate: s.statusDate || "" };
 };
 const emptyState = () => parseState("{}");
 
@@ -302,6 +319,9 @@ async function updateState(mutate) {
   throw new Error("Gagal menyimpan catatan setelah 5x");
 }
 const addIds = (ids, more) => [...new Set([...(ids || []), ...more])];
+const STATUS_HOUR = Number(config.statusHourWib ?? 7);
+const wibNow = () => new Date(Date.now() + 7 * 3600 * 1000); // read with the UTC getters
+const wibDate = () => wibNow().toISOString().slice(0, 10);
 
 // ---------- one check ----------
 async function checkOnce() {
@@ -364,11 +384,25 @@ async function checkOnce() {
     });
   }
 
-  if (fresh.length || ending.length || rateChanged || state.fails) {
+  // Daily status, once a day on the first good check after STATUS_HOUR WIB: proof the search is running.
+  const today = wibDate();
+  const statusDue = wibNow().getUTCHours() >= STATUS_HOUR && state.statusDate !== today;
+  if (statusDue) {
+    const auc = items.filter((i) => i.auction).length, flea = items.filter((i) => i.flea).length;
+    await notify({
+      title: `Status harian: pencarian Yahoo ${NAME} berjalan normal`,
+      message: lines(`${items.length} listing sedang dipantau: ${auc} lelang, ${flea} Yahoo Flea Market, ${items.length - auc - flea} beli langsung.`,
+        `Akses ke Yahoo sehat (tidak dibatasi). Dicek dari ${ON_ACTIONS ? "GitHub" : "PC"}.`, rateLine(rate)),
+      url: SEARCH_PAGE, tags: ["white_check_mark"], priority: 2,
+    });
+  }
+
+  if (fresh.length || ending.length || rateChanged || state.fails || statusDue) {
     await updateState((st) => {
       st.ids = addIds(st.ids, fresh.map((n) => n.id));
       st.reminded = [...new Set([...st.reminded, ...ending.map((n) => n.id)])];
       st.fails = 0; saveRate(st);
+      if (statusDue) st.statusDate = today;
     });
   }
   log(`OK: ${items.length} listing dicek, ${fresh.length} baru, ${ending.length} segera tutup.`);
