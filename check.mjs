@@ -95,7 +95,12 @@ async function searchYahoo(keyword, s1 = "new", o1 = "d") {
     id: String(it.auctionId),
     name: it.title,
     price: Number(it.price),
-    url: `https://auctions.yahoo.co.jp/jp/auction/${it.auctionId}`,
+    // Yahoo!フリマ (flea market, ids like "z123…") items show up in auction search but only open
+    // on the flea market site; the auction URL gives "page not found" for them.
+    url: it.isFleamarketItem
+      ? `https://paypayfleamarket.yahoo.co.jp/item/${it.auctionId}`
+      : `https://auctions.yahoo.co.jp/jp/auction/${it.auctionId}`,
+    flea: !!it.isFleamarketItem,
     thumb: it.imageUrl,
     auction: !it.isFixedPrice,
     buyNow: it.buyNowPrice ? Number(it.buyNowPrice) : 0,
@@ -213,7 +218,7 @@ async function notify({ title, message, url, image, tags = ["racing_car"], prior
 
 // Body lines of a listing: what kind of sale it is, bids, buy-now price, closing time.
 function detail(n, rate) {
-  if (!n.auction) return lines(n.name, `Harga tetap, bisa langsung dibeli${n.cond === "NEW" ? " (baru)" : ""}`, rateLine(rate));
+  if (!n.auction) return lines(n.name, `Harga tetap, bisa langsung dibeli${n.flea ? " di Yahoo!フリマ (flea market)" : ""}${n.cond === "NEW" ? " (baru)" : ""}`, rateLine(rate));
   return lines(n.name,
     `Lelang: harga saat ini ${rp(n.price, rate)}, ${n.bids} bid`,
     n.buyNow && n.buyNow !== n.price && `Bisa beli langsung: ${rp(n.buyNow, rate)}`,
@@ -309,7 +314,7 @@ async function checkOnce() {
     const e = era(n.name);
     if (!ON_ACTIONS) log(`BARU (${n.auction ? "lelang" : "harga tetap"}): ${n.price} yen | ${n.name} | ${n.url}`);
     await notify({
-      title: `${NAME} baru (Yahoo ${n.auction ? "Lelang" : "Beli Langsung"}) ${e.label}: ${rp(n.price, rate)}`,
+      title: `${NAME} baru (Yahoo ${n.auction ? "Lelang" : n.flea ? "Flea Market" : "Beli Langsung"}) ${e.label}: ${rp(n.price, rate)}`,
       message: detail(n, rate), url: n.url, image: n.thumb, tags: [e.tag, n.auction ? "hammer" : "shopping_cart"],
     });
   }
