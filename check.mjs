@@ -81,11 +81,35 @@ function era(name) {
   return { label: E.unknownLabel || "", tag: "grey_question" };
 }
 
+// ---------- polite requests ----------
+// Never burst a site. Requests to one host are at least 1.5-3 s apart, and an HTTP 429 or 403
+// ("too many requests" / "refused") puts that host on a cooldown: 30 minutes, doubling up to
+// 6 hours, during which it is not contacted at all. A good answer resets the cooldown.
+const hosts = new Map(); // host -> { last, until, backoff }
+class Cooldown extends Error {}
+async function politeFetch(url, init = {}) {
+  const host = new URL(url).host;
+  const h = hosts.get(host) || { last: 0, until: 0, backoff: 0 };
+  hosts.set(host, h);
+  if (Date.now() < h.until) throw new Cooldown(`${host} sedang dijeda sampai ${toWib(h.until)}`);
+  const wait = h.last + 1500 + Math.random() * 1500 - Date.now();
+  if (wait > 0) await sleep(wait);
+  h.last = Date.now();
+  const res = await fetch(url, init);
+  if (res.status === 429 || res.status === 403) {
+    h.backoff = Math.min(h.backoff ? h.backoff * 2 : 30 * 60000, 6 * 3600000);
+    h.until = Date.now() + h.backoff;
+    throw new Cooldown(`${host} membalas HTTP ${res.status}; dijeda ${Math.round(h.backoff / 60000)} menit sampai ${toWib(h.until)}`);
+  }
+  if (res.ok) h.backoff = 0;
+  return res;
+}
+
 // ---------- Yahoo! Auctions search ----------
 // The search page is a Next.js page; the listings are in its __NEXT_DATA__ JSON.
 // s1=new&o1=d: newest first.  s1=end&o1=a: closing soonest first.
 async function searchYahoo(keyword, s1 = "new", o1 = "d") {
-  const res = await fetch(searchUrl(keyword, s1, o1), { headers: { "User-Agent": UA, "Accept-Language": "ja" }, signal: AbortSignal.timeout(30000) });
+  const res = await politeFetch(searchUrl(keyword, s1, o1), { headers: { "User-Agent": UA, "Accept-Language": "ja" }, signal: AbortSignal.timeout(30000) });
   if (!res.ok) throw new Error(`Yahoo HTTP ${res.status}`);
   const m = (await res.text()).match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
   if (!m) throw new Error("Yahoo: data listing tidak ditemukan di halaman");
@@ -121,8 +145,10 @@ async function collect() {
       calls++;
       try {
         for (const it of await searchYahoo(kw, s1, o1)) if (!byId.has(it.id)) byId.set(it.id, it);
-      } catch (e) { errors.push(`${kw} (${s1}): ${e.message}`); }
-      await sleep(400);
+      } catch (e) {
+        if (e instanceof Cooldown) return { cooled: e.message }; // stop contacting the site at once
+        errors.push(`${kw} (${s1}): ${e.message}`);
+      }
     }
   }
   return { items: [...byId.values()].filter((it) => isTarget(it.name)), errors, allFailed: errors.length === calls };
@@ -281,7 +307,9 @@ const addIds = (ids, more) => [...new Set([...(ids || []), ...more])];
 async function checkOnce() {
   const { state } = await loadState();
   const rate = await getRate(state);
-  const { items, errors, allFailed } = await collect();
+  const found = await collect();
+  if (found.cooled) { log(`Dilewati: ${found.cooled}`); return; } // our own pause, not a failure
+  const { items, errors, allFailed } = found;
 
   if (errors.length) log(`Sebagian pencarian gagal: ${errors.join(" | ")}`);
   if (allFailed) {
