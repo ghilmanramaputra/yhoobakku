@@ -122,6 +122,20 @@ async function politeFetch(url, init = {}) {
 }
 const SITE_LABELS = { "auctions.yahoo.co.jp": "Yahoo Auctions", "paypayfleamarket.yahoo.co.jp": "Yahoo Flea Market", "api.mercari.jp": "Mercari", "gql.tokopedia.com": "Tokopedia" };
 
+// ---------- platforms ----------
+// Two different websites. Every listing notification starts with its flag, and its link always
+// points to the same website as the flag.
+const PLATFORMS = {
+  AUC: { flag: "AUC", site: "Yahoo Auctions", host: "auctions.yahoo.co.jp", link: (id) => `https://auctions.yahoo.co.jp/jp/auction/${id}` },
+  FM: { flag: "FM", site: "Yahoo Flea Market", host: "paypayfleamarket.yahoo.co.jp", link: (id) => `https://paypayfleamarket.yahoo.co.jp/item/${id}` },
+};
+function platformOf(it) {
+  const p = it.isFleamarketItem || (it.seller && it.seller.type === "FLEAMARKET") ? PLATFORMS.FM : PLATFORMS.AUC;
+  return { platform: p, flea: p === PLATFORMS.FM, url: p.link(it.auctionId) };
+}
+// Last guard before sending: the link's website must be the flag's website.
+const linkMatches = (n) => { try { return new URL(n.url).host === n.platform.host; } catch { return false; } };
+
 // ---------- Yahoo! Auctions search ----------
 // The search page is a Next.js page; the listings are in its __NEXT_DATA__ JSON.
 // s1=new&o1=d: newest first.  s1=end&o1=a: closing soonest first.
@@ -136,12 +150,9 @@ async function searchYahoo(keyword, s1 = "new", o1 = "d") {
     id: String(it.auctionId),
     name: it.title,
     price: Number(it.price),
-    // Yahoo!フリマ (flea market, ids like "z123…") items show up in auction search but only open
-    // on the flea market site; the auction URL gives "page not found" for them.
-    url: it.isFleamarketItem
-      ? `https://paypayfleamarket.yahoo.co.jp/item/${it.auctionId}`
-      : `https://auctions.yahoo.co.jp/jp/auction/${it.auctionId}`,
-    flea: !!it.isFleamarketItem,
+    // Yahoo!フリマ (flea market) items show up in auction search but only open on the flea market
+    // site. The platform decides both the [AUC]/[FM] flag and the link, so they can never differ.
+    ...platformOf(it),
     thumb: it.imageUrl,
     auction: !it.isFixedPrice,
     buyNow: it.buyNowPrice ? Number(it.buyNowPrice) : 0,
@@ -248,10 +259,10 @@ function toast(title, message, url, image) {
   const data = Buffer.from(JSON.stringify({ title, message, url: url || "", image: image || "" }), "utf8").toString("base64");
   execFile("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(DIR, "toast.ps1"), "-Data", data], { windowsHide: true }, () => {});
 }
-async function notify({ title, message, url, image, tags = ["racing_car"], priority = 4 }) {
+async function notify({ title, message, url, image, tags = ["racing_car"], priority = 4, linkLabel = "Buka listing" }) {
   toast(title, message, url, image);
   const payload = { topic: NTFY_TOPIC, title, message, priority, tags };
-  if (url) { payload.click = url; payload.actions = [{ action: "view", label: "Buka listing", url }]; }
+  if (url) { payload.click = url; payload.actions = [{ action: "view", label: linkLabel, url }]; }
   if (image) payload.attach = image;
   try {
     const r = await fetch(local.ntfyServer || "https://ntfy.sh", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
@@ -261,8 +272,8 @@ async function notify({ title, message, url, image, tags = ["racing_car"], prior
 
 // Body lines of a listing: what kind of sale it is, bids, buy-now price, closing time.
 function detail(n, rate) {
-  if (!n.auction) return lines(n.name, `Harga tetap, bisa langsung dibeli${n.flea ? " di Yahoo!フリマ (flea market)" : ""}${n.cond === "NEW" ? " (baru)" : ""}`, rateLine(rate));
-  return lines(n.name,
+  if (!n.auction) return lines(n.name, `Platform: ${n.platform.site}`, `Harga tetap, bisa langsung dibeli${n.cond === "NEW" ? " (baru)" : ""}`, rateLine(rate));
+  return lines(n.name, `Platform: ${n.platform.site}`,
     `Lelang: harga saat ini ${rp(n.price, rate)}, ${n.bids} bid`,
     n.buyNow && n.buyNow !== n.price && `Bisa beli langsung: ${rp(n.buyNow, rate)}`,
     n.end && `Tutup: ${toWib(n.end)} (${left(n.end)} lagi)`,
@@ -362,8 +373,9 @@ async function checkOnce() {
     const e = era(n.name);
     if (!ON_ACTIONS) log(`BARU (${n.auction ? "lelang" : "harga tetap"}): ${n.price} yen | ${n.name} | ${n.url}`);
     await notify({
-      title: `${NAME} baru (Yahoo ${n.auction ? "Lelang" : n.flea ? "Flea Market" : "Beli Langsung"}) ${e.label}: ${rp(n.price, rate)}`,
-      message: detail(n, rate), url: n.url, image: n.thumb, tags: [e.tag, n.auction ? "hammer" : "shopping_cart"],
+      title: `[${n.platform.flag}] ${NAME} baru (${n.auction ? "Lelang" : n.flea ? "Harga tetap" : "Beli Langsung"}) ${e.label}: ${rp(n.price, rate)}`,
+      message: detail(n, rate), url: linkMatches(n) ? n.url : "", image: n.thumb, tags: [e.tag, n.auction ? "hammer" : "shopping_cart"],
+      linkLabel: `Buka di ${n.platform.site}`,
     });
   }
 
@@ -379,8 +391,9 @@ async function checkOnce() {
     const e = era(n.name);
     if (!ON_ACTIONS) log(`SEGERA TUTUP (${left(n.end)}): ${n.price} yen, ${n.bids} bid | ${n.name} | ${n.url}`);
     await notify({
-      title: `SEGERA TUTUP ${left(n.end)} | ${NAME} ${e.label}: ${rp(n.price, rate)}`,
-      message: detail(n, rate), url: n.url, image: n.thumb, tags: ["alarm_clock"], priority: 5,
+      title: `[${n.platform.flag}] SEGERA TUTUP ${left(n.end)} | ${NAME} ${e.label}: ${rp(n.price, rate)}`,
+      message: detail(n, rate), url: linkMatches(n) ? n.url : "", image: n.thumb, tags: ["alarm_clock"], priority: 5,
+      linkLabel: `Buka di ${n.platform.site}`,
     });
   }
 
