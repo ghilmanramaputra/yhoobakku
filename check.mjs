@@ -57,10 +57,20 @@ const SEARCH_PAGE = searchUrl(config.keywords[0]);
 const norm = (s) => (s || "").normalize("NFKC").toLowerCase().replace(/[\s\-_.・]/g, "");
 const MUST = config.mustMatch.map(norm);
 const EXCLUDE = (config.exclude || []).map(norm);
+// Only the complete car is reported, never loose bits (bodies, stickers, parts, goods), with the
+// same rules as the Mercari watcher: partKeep phrases are removed, then partExclude, then a title
+// with partWord counts as a part unless it also has wholeWord.
+const PART_EXCLUDE = (config.partExclude || []).map(norm);
+const PART_KEEP = (config.partKeep || []).map(norm);
+const PART_WORD = norm(config.partWord || ""), WHOLE_WORD = norm(config.wholeWord || "");
 function isTarget(name) {
-  const n = norm(name);
+  let n = norm(name);
   if (EXCLUDE.some((x) => n.includes(x))) return false;
-  return MUST.some((m) => n.includes(m));
+  if (!MUST.some((m) => n.includes(m))) return false;
+  for (const k of PART_KEEP) n = n.split(k).join("");
+  if (PART_EXCLUDE.some((x) => n.includes(x))) return false;
+  if (PART_WORD && n.includes(PART_WORD) && !(WHOLE_WORD && n.includes(WHOLE_WORD))) return false;
+  return true;
 }
 
 // ---------- edition label (shown in the notification, never filters anything) ----------
