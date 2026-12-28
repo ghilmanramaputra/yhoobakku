@@ -86,7 +86,7 @@ function era(name) {
     const o = /当時物|当時もの/.test(n), r = /再販|復刻/.test(n);
     old = o && !r; reissue = r && !o;
   }
-  if (old) return { label: E.old.label, tag: "jp" };
+  if (old) return { label: E.old.label, tag: "jp", jp: true };
   if (reissue) return { label: E.reissue.label, tag: "repeat" };
   return { label: E.unknownLabel || "", tag: "grey_question" };
 }
@@ -390,6 +390,7 @@ async function checkOnce() {
   const fresh = items.filter((i) => !seen.has(i.id)).sort((a, b) => a.price - b.price);
   for (const n of fresh) {
     const e = era(n.name);
+    if (!e.jp) continue; // only confirmed Japanese listings are notified; the id is still recorded
     if (!ON_ACTIONS) log(`BARU (${n.auction ? "lelang" : "harga tetap"}): ${n.price} yen | ${n.name} | ${n.url}`);
     await notify({
       title: `[${n.platform.flag}] ${NAME} baru (${n.auction ? "Lelang" : n.flea ? "Harga tetap" : "Beli Langsung"}) ${e.label}: ${rp(n.price, rate)}`,
@@ -404,7 +405,7 @@ async function checkOnce() {
   const reminded = new Set(state.reminded);
   const freshIds = new Set(fresh.map((n) => n.id));
   const ending = ENDING_MIN > 0
-    ? items.filter((i) => i.auction && i.end > now && i.end - now <= ENDING_MIN * 60000 && !reminded.has(i.id)).sort((a, b) => a.end - b.end)
+    ? items.filter((i) => i.auction && i.end > now && i.end - now <= ENDING_MIN * 60000 && !reminded.has(i.id) && era(i.name).jp).sort((a, b) => a.end - b.end)
     : [];
   for (const n of ending.filter((n) => !freshIds.has(n.id))) {
     const e = era(n.name);
